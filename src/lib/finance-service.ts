@@ -1,4 +1,5 @@
 import fs from "fs/promises";
+import os from "os";
 import path from "path";
 import crypto from "crypto";
 import {
@@ -30,7 +31,9 @@ interface LocalDatabase {
   transactions: Transaction[];
 }
 
-const LOCAL_DB_DIR = path.join(process.cwd(), ".data");
+const LOCAL_DB_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), "arusku-data")
+  : path.join(process.cwd(), ".data");
 const LOCAL_DB_FILE = path.join(LOCAL_DB_DIR, "db.json");
 const LOCAL_OWNER_ID = "local-single-owner";
 

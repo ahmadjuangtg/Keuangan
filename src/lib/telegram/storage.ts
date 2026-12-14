@@ -1,17 +1,23 @@
 import fs from "fs/promises";
+import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 import {
   Category,
+  CategoryType,
   TelegramDraft,
   Transaction,
   Wallet,
+  WalletType,
   Workspace,
 } from "@/types/finance";
 import { isSupabaseConfigured } from "@/lib/supabase/server";
+import { getCurrentMonthISO } from "@/lib/format";
 
-const DATA_DIR = path.join(process.cwd(), ".data");
+const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), "arusku-data")
+  : path.join(process.cwd(), ".data");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "db.json");
 const TELEGRAM_STATE_FILE = path.join(DATA_DIR, "telegram-state.json");
 const TELEGRAM_SECRETS_FILE = path.join(DATA_DIR, "telegram-secrets.json");
@@ -139,12 +145,16 @@ export async function readLocalTelegramState(): Promise<LocalTelegramState> {
 export async function writeLocalTelegramState(
   state: LocalTelegramState
 ): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(
-    TELEGRAM_STATE_FILE,
-    JSON.stringify(state, null, 2),
-    "utf-8"
-  );
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(
+      TELEGRAM_STATE_FILE,
+      JSON.stringify(state, null, 2),
+      "utf-8"
+    );
+  } catch {
+    // ignore read-only serverless environment
+  }
 }
 
 function getSupabaseAdminClient() {
@@ -507,4 +517,206 @@ export async function commitTelegramDraftToTransaction(
   }
 
   return { transaction: inserted as Transaction, newWalletBalance: bal };
+}
+
+// ============================================================================
+// SERVER-TO-SERVER BOT HELPERS (Works both Locally & on Vercel Webhook!)
+// ============================================================================
+
+export async function botCreateCategory(input: {
+  workspace_id: string;
+  name: string;
+  type: CategoryType;
+}): Promise<Category> {
+  if (!isSupabaseConfigured()) {
+    const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+    const db = JSON.parse(raw) as LocalDbShape;
+    const cat: Category = {
+      id: crypto.randomUUID(),
+      workspace_id: input.workspace_id,
+      name: input.name.trim(),
+      type: input.type,
+      group_type: input.type === "income" ? "revenue" : "operational",
+      color: input.type === "income" ? "emerald" : "amber",
+      created_at: new Date().toISOString(),
+    };
+    db.categories.push(cat);
+    await fs.writeFile(LOCAL_DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+    return cat;
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) throw new Error("Supabase admin client tidak tersedia.");
+  const { data, error } = await admin
+    .from("categories")
+    .insert({
+      workspace_id: input.workspace_id,
+      name: input.name.trim(),
+      type: input.type,
+      group_type: input.type === "income" ? "revenue" : "operational",
+      color: input.type === "income" ? "emerald" : "amber",
+    })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message || "Gagal menambah kategori.");
+  return data as Category;
+}
+
+export async function botDeleteCategory(categoryId: string): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+    const db = JSON.parse(raw) as LocalDbShape;
+    db.transactions = db.transactions.map((t) =>
+      t.category_id === categoryId ? { ...t, category_id: null } : t
+    );
+    db.categories = db.categories.filter((c) => c.id !== categoryId);
+    await fs.writeFile(LOCAL_DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+    return;
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) throw new Error("Supabase admin client tidak tersedia.");
+  const { error } = await admin.from("categories").delete().eq("id", categoryId);
+  if (error) throw new Error(error.message);
+}
+
+export async function botCreateWallet(input: {
+  workspace_id: string;
+  name: string;
+  type: WalletType;
+  initial_balance: number;
+}): Promise<Wallet> {
+  if (!isSupabaseConfigured()) {
+    const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+    const db = JSON.parse(raw) as LocalDbShape;
+    const wallet: Wallet = {
+      id: crypto.randomUUID(),
+      workspace_id: input.workspace_id,
+      name: input.name.trim(),
+      type: input.type,
+      initial_balance: Math.round(Number(input.initial_balance) || 0),
+      color: "blue",
+      is_default: false,
+      created_at: new Date().toISOString(),
+    };
+    db.wallets.push(wallet);
+    await fs.writeFile(LOCAL_DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+    return wallet;
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) throw new Error("Supabase admin client tidak tersedia.");
+  const { data, error } = await admin
+    .from("wallets")
+    .insert({
+      workspace_id: input.workspace_id,
+      name: input.name.trim(),
+      type: input.type,
+      initial_balance: Math.round(Number(input.initial_balance) || 0),
+      color: "blue",
+      is_default: false,
+    })
+    .select("*")
+    .single();
+  if (error || !data) throw new Error(error?.message || "Gagal menambah dompet.");
+  return data as Wallet;
+}
+
+export async function botUpdateWalletBalance(
+  walletId: string,
+  newInitialBalance: number
+): Promise<void> {
+  const initial_balance = Math.round(Number(newInitialBalance) || 0);
+  if (!isSupabaseConfigured()) {
+    const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+    const db = JSON.parse(raw) as LocalDbShape;
+    db.wallets = db.wallets.map((w) =>
+      w.id === walletId ? { ...w, initial_balance } : w
+    );
+    await fs.writeFile(LOCAL_DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+    return;
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) throw new Error("Supabase admin client tidak tersedia.");
+  const { error } = await admin
+    .from("wallets")
+    .update({ initial_balance })
+    .eq("id", walletId);
+  if (error) throw new Error(error.message);
+}
+
+export async function botGetWorkspaceSummary(workspaceId: string): Promise<{
+  selectedMonth: string;
+  totalBalance: number;
+  monthlyIncome: number;
+  monthlyExpense: number;
+  wallets: Array<{ name: string; current_balance: number }>;
+}> {
+  const selectedMonth = getCurrentMonthISO();
+  let wallets: Wallet[] = [];
+  let transactions: Transaction[] = [];
+
+  if (!isSupabaseConfigured()) {
+    const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+    const db = JSON.parse(raw) as LocalDbShape;
+    wallets = db.wallets.filter((w) => w.workspace_id === workspaceId);
+    transactions = db.transactions.filter((t) => t.workspace_id === workspaceId);
+  } else {
+    const admin = getSupabaseAdminClient();
+    if (admin) {
+      const [wRes, tRes] = await Promise.all([
+        admin
+          .from("wallets")
+          .select("*")
+          .eq("workspace_id", workspaceId)
+          .order("created_at", { ascending: true }),
+        admin
+          .from("transactions")
+          .select("*")
+          .eq("workspace_id", workspaceId),
+      ]);
+      wallets = (wRes.data || []) as Wallet[];
+      transactions = (tRes.data || []) as Transaction[];
+    }
+  }
+
+  const balMap = new Map<string, number>();
+  for (const w of wallets) balMap.set(w.id, Number(w.initial_balance) || 0);
+
+  let monthlyIncome = 0;
+  let monthlyExpense = 0;
+
+  for (const tx of transactions) {
+    const amt = Number(tx.amount) || 0;
+    if (tx.type === "income") {
+      balMap.set(tx.wallet_id, (balMap.get(tx.wallet_id) || 0) + amt);
+      if (tx.transaction_date.startsWith(selectedMonth)) monthlyIncome += amt;
+    } else if (tx.type === "expense") {
+      balMap.set(tx.wallet_id, (balMap.get(tx.wallet_id) || 0) - amt);
+      if (tx.transaction_date.startsWith(selectedMonth)) monthlyExpense += amt;
+    } else if (tx.type === "transfer") {
+      balMap.set(tx.wallet_id, (balMap.get(tx.wallet_id) || 0) - amt);
+      if (tx.to_wallet_id) {
+        balMap.set(tx.to_wallet_id, (balMap.get(tx.to_wallet_id) || 0) + amt);
+      }
+    }
+  }
+
+  const walletSummaries = wallets.map((w) => ({
+    name: w.name,
+    current_balance: balMap.get(w.id) || 0,
+  }));
+  const totalBalance = walletSummaries.reduce(
+    (acc, w) => acc + w.current_balance,
+    0
+  );
+
+  return {
+    selectedMonth,
+    totalBalance,
+    monthlyIncome,
+    monthlyExpense,
+    wallets: walletSummaries,
+  };
 }

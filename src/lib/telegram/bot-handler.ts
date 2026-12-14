@@ -13,6 +13,11 @@ import {
 } from "@/lib/telegram/api";
 import {
   OwnerContextData,
+  botCreateCategory,
+  botCreateWallet,
+  botDeleteCategory,
+  botGetWorkspaceSummary,
+  botUpdateWalletBalance,
   commitTelegramDraftToTransaction,
   deleteTelegramDraft,
   getOwnerContextByTelegramUser,
@@ -26,13 +31,6 @@ import {
   parseChatIntentWithAI,
   parseReceiptPhotoWithGemini,
 } from "@/lib/telegram/gemini-parser";
-import {
-  createCategoryRecord,
-  createWalletRecord,
-  deleteCategoryRecord,
-  getWorkspaceSnapshot,
-  updateWalletRecord,
-} from "@/lib/finance-service";
 
 function escapeHtml(s: string): string {
   return s
@@ -165,29 +163,26 @@ function buildMainDraftKeyboard(
 async function renderSummaryHtml(ctx: OwnerContextData): Promise<string> {
   const sections: string[] = [`<b>💳 Ringkasan Saldo &amp; Arus Kas ArusKu</b>`];
   for (const ws of ctx.workspaces) {
-    const snap = await getWorkspaceSnapshot(ws.id);
-    if (!snap) continue;
+    const snap = await botGetWorkspaceSummary(ws.id);
     sections.push(
       `\n${ws.type === "business" ? "💼" : "👤"} <b>${escapeHtml(
         ws.name
-      )}</b> — Total Saldo: <code>${formatRupiah(
-        snap.summary.totalBalance
-      )}</code>`
+      )}</b> — Total Saldo: <code>${formatRupiah(snap.totalBalance)}</code>`
     );
     sections.push(
       `  📈 Masuk (${formatMonthIndo(
-        snap.summary.selectedMonth
-      )}): <code>+${formatRupiah(snap.summary.monthlyIncome)}</code>`
+        snap.selectedMonth
+      )}): <code>+${formatRupiah(snap.monthlyIncome)}</code>`
     );
     sections.push(
       `  📉 Keluar (${formatMonthIndo(
-        snap.summary.selectedMonth
-      )}): <code>-${formatRupiah(snap.summary.monthlyExpense)}</code>`
+        snap.selectedMonth
+      )}): <code>-${formatRupiah(snap.monthlyExpense)}</code>`
     );
     for (const w of snap.wallets) {
       sections.push(
         `  • ${escapeHtml(w.name)}: <code>${formatRupiah(
-          w.current_balance ?? w.initial_balance
+          w.current_balance
         )}</code>`
       );
     }
@@ -420,7 +415,7 @@ async function handleTextOrPhotoMessage(
         return;
       }
 
-      const created = await createCategoryRecord({
+      const created = await botCreateCategory({
         workspace_id: ws.id,
         name: aiIntent.category_name,
         type: aiIntent.category_type,
@@ -447,7 +442,7 @@ async function handleTextOrPhotoMessage(
 
     if (aiIntent.intent === "delete_category") {
       const ws = ctx.workspaces.find((w) => w.id === aiIntent.workspace_id);
-      await deleteCategoryRecord(aiIntent.category_id);
+      await botDeleteCategory(aiIntent.category_id);
       await tgEditMessageText(token, {
         chat_id: chatId,
         message_id: loadingMsg.message_id,
@@ -475,7 +470,7 @@ async function handleTextOrPhotoMessage(
       const ws =
         ctx.workspaces.find((w) => w.id === aiIntent.workspace_id) ||
         ctx.workspaces[0];
-      const created = await createWalletRecord({
+      const created = await botCreateWallet({
         workspace_id: ws.id,
         name: aiIntent.wallet_name,
         type: aiIntent.wallet_type,
@@ -503,11 +498,10 @@ async function handleTextOrPhotoMessage(
         (w) => w.id === aiIntent.wallet_id
       );
       if (targetWallet) {
-        await updateWalletRecord(targetWallet.id, {
-          name: targetWallet.name,
-          type: targetWallet.type,
-          initial_balance: aiIntent.new_initial_balance,
-        });
+        await botUpdateWalletBalance(
+          targetWallet.id,
+          aiIntent.new_initial_balance
+        );
         await tgEditMessageText(token, {
           chat_id: chatId,
           message_id: loadingMsg.message_id,
