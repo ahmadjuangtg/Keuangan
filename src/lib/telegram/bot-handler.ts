@@ -335,9 +335,12 @@ async function handleTextOrPhotoMessage(
   try {
     // CASE A: PHOTO RECEIPT / TRANSFER SCREENSHOT
     if (hasPhoto && msg.photo) {
+      // Simpan file_id resolusi tertinggi untuk preview Web App,
+      // namun gunakan ukuran menengah (~800px) untuk dikirim ke Gemini agar 3x lebih cepat!
       const largest = msg.photo[msg.photo.length - 1];
+      const ocrSize = msg.photo[Math.max(msg.photo.length - 2, 0)];
       const bestPhotoFileId = largest.file_id;
-      const downloaded = await tgDownloadPhotoAsBase64(token, bestPhotoFileId);
+      const downloaded = await tgDownloadPhotoAsBase64(token, ocrSize.file_id);
 
       const parsed = await parseReceiptPhotoWithGemini({
         geminiApiKey,

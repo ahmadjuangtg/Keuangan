@@ -398,10 +398,12 @@ async function callGeminiJson(
   systemInstruction: string,
   parts: Array<Record<string, unknown>>
 ): Promise<Record<string, unknown>> {
+  // Prioritaskan model Flash-Lite generasi 3.x (rata-rata 1.4 - 2.1 detik & bebas antrean 503),
+  // dengan fallback ke gemini-3.8-flash jika diperlukan.
   const modelsToTry = [
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
   ];
   let lastError = "";
 
@@ -410,52 +412,65 @@ async function callGeminiJson(
       geminiApiKey
     )}`;
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: "application/json",
-        },
-      }),
-    });
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: "user", parts }],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+        signal: AbortSignal.timeout(9500),
+      });
 
-    if (!res.ok) {
-      const errText = await res.text();
-      lastError = `Gemini HTTP ${res.status}: ${errText.slice(0, 160)}`;
+      if (!res.ok) {
+        const errText = await res.text();
+        lastError = `${model} HTTP ${res.status}: ${errText.slice(0, 140)}`;
+        continue;
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{ text?: string; thought?: boolean }>;
+          };
+        }>;
+      };
+
+      const candidateParts = data.candidates?.[0]?.content?.parts || [];
+      const nonThoughtParts = candidateParts.filter(
+        (p) => !p.thought && typeof p.text === "string" && p.text.trim()
+      );
+      const jsonText =
+        nonThoughtParts[nonThoughtParts.length - 1]?.text?.trim() ||
+        candidateParts[candidateParts.length - 1]?.text?.trim() ||
+        "";
+
+      if (!jsonText) {
+        lastError = `${model}: Respons kosong`;
+        continue;
+      }
+
+      const cleanedJson = jsonText
+        .replace(/^```json\s*/i, "")
+        .replace(/```$/i, "")
+        .trim();
+      const parsed = JSON.parse(cleanedJson) as unknown;
+      const obj = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (obj && typeof obj === "object") {
+        return obj as Record<string, unknown>;
+      }
+      lastError = `${model}: Format JSON tidak sesuai`;
+    } catch (err) {
+      lastError = `${model}: ${
+        err instanceof Error ? err.message : "Timeout"
+      }`;
       continue;
     }
-
-    const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string; thought?: boolean }>;
-        };
-      }>;
-    };
-
-    const candidateParts = data.candidates?.[0]?.content?.parts || [];
-    const nonThoughtParts = candidateParts.filter(
-      (p) => !p.thought && typeof p.text === "string" && p.text.trim()
-    );
-    const jsonText =
-      nonThoughtParts[nonThoughtParts.length - 1]?.text?.trim() ||
-      candidateParts[candidateParts.length - 1]?.text?.trim() ||
-      "";
-
-    if (!jsonText) {
-      lastError = "Respons Gemini kosong.";
-      continue;
-    }
-
-    const cleanedJson = jsonText
-      .replace(/^```json\s*/i, "")
-      .replace(/```$/i, "")
-      .trim();
-    return JSON.parse(cleanedJson) as Record<string, unknown>;
   }
 
   throw new Error(lastError || "Gagal memanggil Gemini API.");

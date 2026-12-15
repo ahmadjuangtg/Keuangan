@@ -156,7 +156,10 @@ export async function tgDownloadPhotoAsBase64(
 ): Promise<{ base64: string; mimeType: string }> {
   const filePath = await tgGetFilePath(token, fileId);
   const fileUrl = `https://api.telegram.org/file/bot${token}/${filePath}`;
-  const res = await fetch(fileUrl, { cache: "no-store" });
+  const res = await fetch(fileUrl, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(10000),
+  });
   if (!res.ok) {
     throw new Error("Gagal mengunduh gambar dari server Telegram.");
   }
@@ -217,7 +220,10 @@ export async function tgGetUpdates(
   )}?offset=${offset}&timeout=${timeoutSec}&allowed_updates=${encodeURIComponent(
     JSON.stringify(["message", "callback_query"])
   )}`;
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url, {
+    cache: "no-store",
+    signal: AbortSignal.timeout((timeoutSec + 6) * 1000),
+  });
   const json = (await res.json()) as {
     ok: boolean;
     result?: TelegramUpdate[];
