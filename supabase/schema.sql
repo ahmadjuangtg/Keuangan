@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS public.transactions (
   transaction_date DATE NOT NULL DEFAULT CURRENT_DATE,
   source TEXT NOT NULL DEFAULT 'web' CHECK (source IN ('web', 'telegram_photo', 'telegram_chat')),
   telegram_file_id TEXT, -- Referensi file_id foto Telegram agar hemat storage (Tahap 2)
+  image_hash TEXT, -- Sidik jari SHA-256 gambar untuk cegah double upload struk
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT valid_transfer_wallets CHECK (
     (type = 'transfer' AND to_wallet_id IS NOT NULL AND to_wallet_id <> wallet_id)
@@ -93,6 +94,8 @@ CREATE TABLE IF NOT EXISTS public.telegram_drafts (
   transaction_date DATE NOT NULL DEFAULT CURRENT_DATE,
   source TEXT NOT NULL CHECK (source IN ('telegram_photo', 'telegram_chat')),
   telegram_file_id TEXT,
+  image_hash TEXT,
+  duplicate_warning TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

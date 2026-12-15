@@ -442,6 +442,7 @@ export async function commitTelegramDraftToTransaction(
       transaction_date: draft.transaction_date,
       source: draft.source,
       telegram_file_id: draft.telegram_file_id || null,
+      image_hash: draft.image_hash || null,
       created_at: new Date().toISOString(),
     };
 
@@ -482,6 +483,7 @@ export async function commitTelegramDraftToTransaction(
       transaction_date: draft.transaction_date,
       source: draft.source,
       telegram_file_id: draft.telegram_file_id || null,
+      image_hash: draft.image_hash || null,
     })
     .select("*")
     .single();
@@ -517,6 +519,77 @@ export async function commitTelegramDraftToTransaction(
   }
 
   return { transaction: inserted as Transaction, newWalletBalance: bal };
+}
+
+// ============================================================================
+// ANTI-DOUBLE UPLOAD VALIDATION HELPERS
+// ============================================================================
+
+export async function findDuplicateTransactionByImage(
+  workspaceIds: string[],
+  imageHash: string,
+  telegramFileId?: string | null
+): Promise<Transaction | null> {
+  if (!isSupabaseConfigured()) {
+    try {
+      const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+      const db = JSON.parse(raw) as LocalDbShape;
+      return (
+        db.transactions.find(
+          (t) =>
+            workspaceIds.includes(t.workspace_id) &&
+            ((t.image_hash && t.image_hash === imageHash) ||
+              (telegramFileId && t.telegram_file_id === telegramFileId))
+        ) || null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin || workspaceIds.length === 0) return null;
+  const { data } = await admin
+    .from("transactions")
+    .select("*")
+    .in("workspace_id", workspaceIds)
+    .eq("image_hash", imageHash)
+    .limit(1);
+
+  return (data?.[0] as Transaction) || null;
+}
+
+export async function findSimilarTransactionsByContent(
+  workspaceIds: string[],
+  amount: number,
+  transactionDate: string
+): Promise<Transaction[]> {
+  if (!isSupabaseConfigured()) {
+    try {
+      const raw = await fs.readFile(LOCAL_DB_FILE, "utf-8");
+      const db = JSON.parse(raw) as LocalDbShape;
+      return db.transactions.filter(
+        (t) =>
+          workspaceIds.includes(t.workspace_id) &&
+          Number(t.amount) === Number(amount) &&
+          t.transaction_date === transactionDate
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin || workspaceIds.length === 0) return [];
+  const { data } = await admin
+    .from("transactions")
+    .select("*")
+    .in("workspace_id", workspaceIds)
+    .eq("amount", amount)
+    .eq("transaction_date", transactionDate)
+    .limit(3);
+
+  return (data as Transaction[]) || [];
 }
 
 // ============================================================================

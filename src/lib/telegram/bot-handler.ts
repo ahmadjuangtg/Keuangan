@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { TelegramDraft } from "@/types/finance";
 import { formatDateIndo, formatMonthIndo, formatRupiah } from "@/lib/format";
 import {
@@ -20,6 +21,8 @@ import {
   botUpdateWalletBalance,
   commitTelegramDraftToTransaction,
   deleteTelegramDraft,
+  findDuplicateTransactionByImage,
+  findSimilarTransactionsByContent,
   getOwnerContextByTelegramUser,
   getRuntimeSecrets,
   getTelegramDraft,
@@ -70,10 +73,22 @@ function renderDraftPreviewHtml(
   const lines = [
     `<b>🧾 Konfirmasi Pencatatan</b> <i>(${sourceLabel})</i>`,
     `━━━━━━━━━━━━━━━━━━`,
+  ];
+
+  if (draft.duplicate_warning) {
+    lines.push(
+      `⚠️ <b>PERINGATAN KEMUNGKINAN DOUBLE UPLOAD!</b>`,
+      `<i>Sudah ada transaksi serupa di tanggal &amp; nominal yang sama:</i>`,
+      `<code>${escapeHtml(draft.duplicate_warning)}</code>`,
+      `━━━━━━━━━━━━━━━━━━`
+    );
+  }
+
+  lines.push(
     `📂 <b>Buku:</b> ${escapeHtml(ws?.name || "-")}`,
     `📌 <b>Jenis:</b> ${typeLabel}`,
-    `💰 <b>Nominal:</b> <code>${formatRupiah(draft.amount)}</code>`,
-  ];
+    `💰 <b>Nominal:</b> <code>${formatRupiah(draft.amount)}</code>`
+  );
 
   if (draft.type === "transfer") {
     lines.push(
@@ -115,12 +130,17 @@ function buildMainDraftKeyboard(
     ? ctx.categories.find((c) => c.id === draft.category_id)
     : undefined;
 
-  const rows: TelegramInlineButton[][] = [
-    [
-      { text: "✅ Simpan", callback_data: `ok:${draft.id}` },
-      { text: "❌ Batal", callback_data: `no:${draft.id}` },
-    ],
-  ];
+  const rows: TelegramInlineButton[][] = draft.duplicate_warning
+    ? [
+        [{ text: "❌ Batalkan (Hindari Double)", callback_data: `no:${draft.id}` }],
+        [{ text: "⚠️ Tetap Simpan (Bukan Double)", callback_data: `ok:${draft.id}` }],
+      ]
+    : [
+        [
+          { text: "✅ Simpan", callback_data: `ok:${draft.id}` },
+          { text: "❌ Batal", callback_data: `no:${draft.id}` },
+        ],
+      ];
 
   if (ctx.workspaces.length > 1) {
     rows.push([
@@ -342,6 +362,40 @@ async function handleTextOrPhotoMessage(
       const bestPhotoFileId = largest.file_id;
       const downloaded = await tgDownloadPhotoAsBase64(token, ocrSize.file_id);
 
+      // LAPIS 1: Cek sidik jari SHA-256 file gambar SEBELUM panggil Gemini AI (hemat kuota & cegah double upload file yang sama!)
+      const imageHash = crypto
+        .createHash("sha256")
+        .update(Buffer.from(downloaded.base64, "base64"))
+        .digest("hex");
+
+      const workspaceIds = ctx.workspaces.map((w) => w.id);
+      const exactDup = await findDuplicateTransactionByImage(
+        workspaceIds,
+        imageHash,
+        bestPhotoFileId
+      );
+
+      if (exactDup) {
+        const dupWs = ctx.workspaces.find((w) => w.id === exactDup.workspace_id);
+        await tgEditMessageText(token, {
+          chat_id: chatId,
+          message_id: loadingMsg.message_id,
+          parse_mode: "HTML",
+          text: [
+            `🚫 <b>Gambar Struk Duplikat Terdeteksi!</b>`,
+            `━━━━━━━━━━━━━━━━━━`,
+            `Gambar yang persis sama sudah pernah Anda simpan sebelumnya:`,
+            `• 📝 <b>${escapeHtml(exactDup.description)}</b>`,
+            `• 💰 Nominal: <code>${formatRupiah(exactDup.amount)}</code>`,
+            `• 📅 Tanggal: ${formatDateIndo(exactDup.transaction_date)}`,
+            `• 📂 Buku: ${escapeHtml(dupWs?.name || "-")}`,
+            ``,
+            `<i>Otomatis ditahan agar tidak tercatat ganda (dan tidak memotong kuota AI).</i>`,
+          ].join("\n"),
+        });
+        return;
+      }
+
       const parsed = await parseReceiptPhotoWithGemini({
         geminiApiKey,
         ctx,
@@ -360,6 +414,24 @@ async function handleTextOrPhotoMessage(
         return;
       }
 
+      // LAPIS 2: Cek apakah struk fisik yang sama difoto ulang dari sudut berbeda (Tanggal + Nominal sama persis)
+      const similarList = await findSimilarTransactionsByContent(
+        workspaceIds,
+        parsed.amount,
+        parsed.transaction_date
+      );
+      const duplicateWarning =
+        similarList.length > 0
+          ? similarList
+              .map(
+                (t) =>
+                  `• ${t.description} (${formatRupiah(t.amount)} • ${formatDateIndo(
+                    t.transaction_date
+                  )})`
+              )
+              .join("\n")
+          : null;
+
       const draft = await saveTelegramDraft({
         owner_id: ctx.ownerId,
         telegram_chat_id: chatId,
@@ -375,6 +447,8 @@ async function handleTextOrPhotoMessage(
         transaction_date: parsed.transaction_date,
         source: "telegram_photo",
         telegram_file_id: bestPhotoFileId,
+        image_hash: imageHash,
+        duplicate_warning: duplicateWarning,
       });
 
       await tgEditMessageText(token, {
@@ -596,6 +670,8 @@ async function handleTextOrPhotoMessage(
   }
 }
 
+const inFlightCommits = new Set<string>();
+
 async function handleCallbackAction(
   token: string,
   cb: TelegramCallbackQuery
@@ -648,6 +724,16 @@ async function handleCallbackAction(
   }
 
   if (action === "ok") {
+    // LAPIS 3: Cegah double-click tombol Simpan saat sinyal lambat
+    if (inFlightCommits.has(draft.id)) {
+      await tgAnswerCallbackQuery(token, {
+        callback_query_id: cb.id,
+        text: "Sedang menyimpan...",
+      });
+      return;
+    }
+    inFlightCommits.add(draft.id);
+
     try {
       const { newWalletBalance } = await commitTelegramDraftToTransaction(draft);
       const ws = ctx.workspaces.find((w) => w.id === draft.workspace_id);
@@ -696,6 +782,8 @@ async function handleCallbackAction(
           err instanceof Error ? err.message : "Gagal menyimpan ke database.",
         show_alert: true,
       });
+    } finally {
+      inFlightCommits.delete(draft.id);
     }
     return;
   }

@@ -59,6 +59,7 @@ export interface Transaction {
   transaction_date: string; // YYYY-MM-DD
   source: TransactionSource;
   telegram_file_id?: string | null;
+  image_hash?: string | null;
   created_at: string;
   // Joined helper fields for UI display
   wallet_name?: string;
@@ -83,6 +84,8 @@ export interface TelegramDraft {
   transaction_date: string;
   source: "telegram_photo" | "telegram_chat";
   telegram_file_id?: string | null;
+  image_hash?: string | null;
+  duplicate_warning?: string | null;
   created_at: string;
 }
 
